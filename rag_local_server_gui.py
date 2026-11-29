@@ -26,6 +26,8 @@ class LocalServerWindow(tk.Toplevel):
         settings = builder.local_server_settings
         installs = find_diag_installs()
         self.game = tk.StringVar(value=settings.get("game") or (installs[0] if installs else ""))
+        self.workshop_folder = settings.get("workshop_folder", "")
+        self.workshop_source = tk.StringVar(value=self.workshop_folder or "Auto-detect")
         self.mission = tk.StringVar(value=settings.get("mission", ""))
         self.map_name = settings.get("map", "Chernarus")
         self.mission_choice = tk.StringVar()
@@ -45,6 +47,7 @@ class LocalServerWindow(tk.Toplevel):
         self.chosen_mods = set(settings.get("mods", []))
         self.local_mods = list(settings.get("local_mods", []))
         self.mod_names = []
+        self.mod_titles = {}
         self.missions = {}
         self.workshop_kinds = {}
         self.local_tools = set()
@@ -131,27 +134,33 @@ class LocalServerWindow(tk.Toplevel):
     def build_mods_tab(self):
         tab = self.mods_tab
         tab.columnconfigure(1, weight=1)
-        tab.rowconfigure(1, weight=1)
-        ttk.Label(tab, text="Search").grid(row=0, column=0, padx=(0, 8))
-        ttk.Entry(tab, textvariable=self.search).grid(row=0, column=1, sticky="ew")
-        ttk.Checkbutton(tab, text="Selected only", variable=self.selected_only, command=self.render_mods).grid(row=0, column=2, padx=8)
-        ttk.Button(tab, text="Refresh", command=self.refresh).grid(row=0, column=3, columnspan=2, sticky="e")
+        tab.rowconfigure(2, weight=1)
+        source = ttk.Frame(tab)
+        source.grid(row=0, column=0, columnspan=5, sticky="ew", pady=(0, 8))
+        ttk.Label(source, text="Mod folder").pack(side="left", padx=(0, 8))
+        ttk.Button(source, text="Use Default", command=self.reset_workshop_folder).pack(side="right", padx=(8, 0))
+        ttk.Button(source, text="Browse", command=self.browse_workshop_folder).pack(side="right", padx=(8, 0))
+        ttk.Entry(source, textvariable=self.workshop_source, state="readonly").pack(side="left", fill="x", expand=True)
+        ttk.Label(tab, text="Search").grid(row=1, column=0, padx=(0, 8))
+        ttk.Entry(tab, textvariable=self.search).grid(row=1, column=1, sticky="ew")
+        ttk.Checkbutton(tab, text="Selected only", variable=self.selected_only, command=self.render_mods).grid(row=1, column=2, padx=8)
+        ttk.Button(tab, text="Refresh", command=self.refresh).grid(row=1, column=3, columnspan=2, sticky="e")
 
         self.mod_table = ttk.Treeview(tab, columns=("enabled", "mod"), show="headings", selectmode="browse", height=5, style="LocalServer.Treeview")
         self.mod_table.heading("enabled", text="Load")
         self.mod_table.heading("mod", text="Workshop mod")
         self.mod_table.column("enabled", width=55, stretch=False, anchor="center")
         self.mod_table.column("mod", width=350)
-        self.mod_table.grid(row=1, column=0, columnspan=4, sticky="nsew", pady=(8, 6))
+        self.mod_table.grid(row=2, column=0, columnspan=4, sticky="nsew", pady=(8, 6))
         scroll = ttk.Scrollbar(tab, command=self.mod_table.yview)
-        scroll.grid(row=1, column=4, sticky="ns", pady=(8, 6))
+        scroll.grid(row=2, column=4, sticky="ns", pady=(8, 6))
         self.mod_table.configure(yscrollcommand=scroll.set)
         self.mod_table.bind("<ButtonRelease-1>", self.toggle_mod)
         self.mod_table.bind("<space>", self.toggle_mod)
         self.search.trace_add("write", lambda *_: self.render_mods())
-        ttk.Label(tab, textvariable=self.mod_count).grid(row=2, column=0, columnspan=2, sticky="w")
+        ttk.Label(tab, textvariable=self.mod_count).grid(row=3, column=0, columnspan=2, sticky="w")
         actions = ttk.Frame(tab)
-        actions.grid(row=2, column=2, columnspan=3, sticky="e")
+        actions.grid(row=3, column=2, columnspan=3, sticky="e")
         ttk.Button(actions, text="Select All", command=self.select_all_mods).pack(side="left")
         ttk.Button(actions, text="Clear Selection", command=self.clear_mods).pack(side="left", padx=(8, 0))
 
@@ -230,9 +239,10 @@ class LocalServerWindow(tk.Toplevel):
         self.mission_choice.set(selected or next(iter(self.missions)))
         self.select_mission()
 
-        mods = discover_workshop_mods(game) if self.game_ready else []
+        mods = discover_workshop_mods(game, self.workshop_folder) if self.game_ready or self.workshop_folder else []
         self.mod_names = [mod.path.name for mod in mods]
-        if self.game_ready:
+        self.mod_titles = {mod.path.name: mod.title for mod in mods}
+        if mods:
             self.chosen_mods.intersection_update(self.mod_names)
         self.workshop_kinds = {mod.path.name: mod.kind for mod in mods}
         self.render_local_mods()
@@ -313,8 +323,9 @@ class LocalServerWindow(tk.Toplevel):
         query = self.search.get().strip().casefold()
         for name in self.mod_names:
             enabled = name in self.chosen_mods
-            if (not self.selected_only.get() or enabled) and query in name.casefold():
-                self.mod_table.insert("", "end", iid=name, values=("☑" if enabled else "☐", name.lstrip("@")))
+            title = self.mod_titles[name]
+            if (not self.selected_only.get() or enabled) and (query in name.casefold() or query in title.casefold()):
+                self.mod_table.insert("", "end", iid=name, values=("☑" if enabled else "☐", title))
         if selected and self.mod_table.exists(selected[0]):
             self.mod_table.selection_set(selected[0])
             self.mod_table.focus(selected[0])
@@ -343,7 +354,7 @@ class LocalServerWindow(tk.Toplevel):
     def refresh_mod_counts(self):
         count = len(set(self.mod_names) & self.chosen_mods)
         local = len(self.local_mods)
-        self.mod_count.set(f"{count} of {len(self.mod_names)} selected")
+        self.mod_count.set(f"{count} of {len(self.mod_names)} selected" if self.mod_names else "No mods found")
         self.mods_summary.set(f"{count} Workshop · {local} local")
         self.tabs.tab(self.mods_tab, text=f"Workshop mods ({count})")
         self.tabs.tab(self.local_mods_tab, text=f"Local mods ({local})")
@@ -421,6 +432,22 @@ class LocalServerWindow(tk.Toplevel):
             self.game.set(path)
             self.refresh()
 
+    def browse_workshop_folder(self):
+        default = Path(self.game.get().strip()) / "!Workshop" if self.game.get().strip() else Path.home()
+        initial = Path(self.workshop_folder) if self.workshop_folder else default
+        if not initial.is_dir():
+            initial = Path.home()
+        path = filedialog.askdirectory(parent=self, title="Select folder containing Workshop mods", initialdir=str(initial), mustexist=True)
+        if path:
+            self.workshop_folder = path
+            self.workshop_source.set(path)
+            self.refresh()
+
+    def reset_workshop_folder(self):
+        self.workshop_folder = ""
+        self.workshop_source.set("Auto-detect")
+        self.refresh()
+
     def browse_mission(self):
         path = filedialog.askdirectory(parent=self, title="Select mission folder containing init.c", initialdir=self.mission.get() or str(Path.home()))
         if path:
@@ -435,7 +462,7 @@ class LocalServerWindow(tk.Toplevel):
             "mode": MODES[self.mode.get()], "game": self.game.get().strip(), "mission": self.mission.get(), "map": self.map_name,
             "player_name": self.player.get().strip(), "port": self.port.get().strip(), "steam_id": self.steam_id.get().strip(),
             "admin": ADMIN_CHOICES[self.admin.get()], "mods": self.selected(),
-            "local_mods": list(self.local_mods),
+            "local_mods": list(self.local_mods), "workshop_folder": self.workshop_folder,
         }
         self.builder.save_path_settings()
 

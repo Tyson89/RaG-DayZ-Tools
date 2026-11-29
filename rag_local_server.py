@@ -30,7 +30,9 @@ READY_TIMEOUT = 120
 @dataclass(frozen=True)
 class WorkshopMod:
     path: Path
+    source: Path
     kind: str = ""
+    title: str = ""
 
 
 @dataclass(frozen=True)
@@ -152,28 +154,74 @@ def has_addons(root):
     )
 
 
-def mod_kind(path):
+def read_mod_metadata(path):
     meta = path / "meta.cpp"
-    if meta.is_file() and meta.stat().st_size <= 65536:
-        match = re.search(r"\bpublishedid\s*=\s*(\d+)", meta.read_text(encoding="utf-8-sig", errors="replace"), re.IGNORECASE)
-        if match:
-            kind = next((key for key, value in WORKSHOP_IDS.items() if match.group(1) == value), "")
-            if kind:
-                return kind
+    try:
+        if meta.is_file() and meta.stat().st_size <= 65536:
+            return meta.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        pass
+    return ""
+
+
+def mod_kind(path, metadata=None):
+    if metadata is None:
+        metadata = read_mod_metadata(path)
+    match = re.search(r"\bpublishedid\s*=\s*(\d+)", metadata, re.IGNORECASE)
+    item_id = match.group(1) if match else path.name
+    kind = next((key for key, value in WORKSHOP_IDS.items() if item_id == value), "")
+    if kind:
+        return kind
     name = re.sub(r"[^a-z0-9]+", "", path.name.lower())
     return next((key for key, names in WORKSHOP_NAMES.items() if name in names), "")
 
 
-def discover_workshop_mods(game_root):
-    root = Path(game_root) / "!Workshop"
-    if not root.is_dir():
+def scan_workshop_folder(root, steam_folders=()):
+    try:
+        entries = sorted(root.iterdir(), key=lambda item: item.name.casefold())
+    except OSError:
         return []
     mods = []
-    for path in sorted(root.iterdir(), key=lambda item: item.name.casefold()):
-        if ";" in path.name or not has_addons(path):
+    for path in entries:
+        try:
+            try:
+                source = path.resolve(strict=True)
+            except (OSError, RuntimeError):
+                if not steam_folders:
+                    continue
+                target = path.readlink()
+                if target.parent.name != "221100" or not target.name.isdecimal():
+                    continue
+                source = next((folder / target.name for folder in steam_folders if has_addons(folder / target.name)), None)
+                if source is None:
+                    continue
+                source = source.resolve(strict=True)
+            if ";" in str(source) or not has_addons(source):
+                continue
+        except (OSError, RuntimeError):
             continue
-        mods.append(WorkshopMod(path, mod_kind(path)))
+        metadata = read_mod_metadata(source)
+        title = re.search(r'^\s*name\s*=\s*"([^"\r\n]+)"', metadata, re.IGNORECASE | re.MULTILINE) if path.name.isdecimal() else None
+        mods.append(WorkshopMod(path, source, mod_kind(path, metadata) or mod_kind(source, metadata), title.group(1) if title else path.name.lstrip("@")))
     return mods
+
+
+def discover_workshop_mods(game_root, workshop_folder=""):
+    if workshop_folder:
+        return scan_workshop_folder(Path(workshop_folder).expanduser())
+    game = Path(game_root)
+    steamapps = [game.parent.parent, *(Path(library) / "steamapps" for library in get_steam_library_roots())]
+    steam_folders = tuple(dict.fromkeys(folder / "workshop" / "content" / "221100" for folder in steamapps))
+    mods = scan_workshop_folder(game / "!Workshop", steam_folders)
+    if mods:
+        return mods
+
+    by_id = {}
+    for folder in steam_folders:
+        for mod in scan_workshop_folder(folder):
+            if mod.path.name.isdecimal():
+                by_id.setdefault(mod.path.name, mod)
+    return sorted(by_id.values(), key=lambda mod: mod.title.casefold())
 
 
 def local_mod_folder(folder):
@@ -218,7 +266,10 @@ def plan_local_server(settings, build_output, data_root):
     output = Path(build_output).resolve() if build_output else None
     if output is not None and not has_addons(output):
         raise BuildError(f"Build Output has no packed Addons folder: {output}")
-    mods = discover_workshop_mods(game)
+    workshop_folder = str(settings.get("workshop_folder", "")).strip()
+    if workshop_folder and not Path(workshop_folder).expanduser().is_dir():
+        raise BuildError(f"Workshop mod folder is unavailable: {workshop_folder}")
+    mods = discover_workshop_mods(game, workshop_folder)
     by_name = {mod.path.name.casefold(): mod for mod in mods}
     chosen = []
     for name in settings.get("mods", []):
@@ -228,7 +279,7 @@ def plan_local_server(settings, build_output, data_root):
         chosen.append(mod)
     for folder in settings.get("local_mods", []):
         path = local_mod_folder(folder)
-        chosen.append(WorkshopMod(path, mod_kind(path)))
+        chosen.append(WorkshopMod(path, path, mod_kind(path)))
 
     tools = {mod.kind: mod for mod in (*mods, *chosen) if mod.kind}
     steam_id = str(settings.get("steam_id", "")).strip()
@@ -253,10 +304,10 @@ def plan_local_server(settings, build_output, data_root):
     paths = []
     seen = set()
     for mod in sorted(chosen, key=lambda item: item.kind != "cf"):
-        resolved = mod.path.resolve()
+        resolved = mod.source.resolve()
         if resolved not in seen and (output is None or (resolved != output and mod.path.name.casefold() != output.name.casefold())):
             seen.add(resolved)
-            paths.append(mod.path)
+            paths.append(mod.source)
     if output is not None:
         paths.append(output)
     if any(";" in str(path) for path in paths):

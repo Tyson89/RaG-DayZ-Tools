@@ -350,6 +350,72 @@ def test_local_server_loads_local_mods_and_explicit_vpp_without_admin_setup(tmp_
         plan_local_server({**options, "local_mods": [str(tmp_path / "missing")]}, output, tmp_path / "managed")
 
 
+def test_local_server_resolves_workshop_links_and_uses_steam_source_as_fallback(tmp_path, monkeypatch):
+    import rag_local_server as local_server
+
+    monkeypatch.setattr(local_server, "get_steam_library_roots", lambda: [])
+    steamapps = tmp_path / "steamapps"
+    game = steamapps / "common" / "DayZ"
+    workshop = game / "!Workshop"
+    workshop.mkdir(parents=True)
+    source = steamapps / "workshop" / "content" / "221100"
+    cf = source / "1559212036"
+    vpp = source / "1828439124"
+    for folder, title in ((cf, "Community Framework"), (vpp, "VPP Admin Tools")):
+        (folder / "Addons").mkdir(parents=True)
+        (folder / "Addons" / "test.pbo").touch()
+        (folder / "meta.cpp").write_text(f'name = "{title}";', encoding="utf-8")
+    previous = tmp_path / "old_library" / "221100" / vpp.name
+    previous.mkdir(parents=True)
+    for name, target in (("@CF", cf), ("@VPPAdminTools", previous)):
+        link = workshop / name
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+        else:
+            link.symlink_to(target, target_is_directory=True)
+    previous.rmdir()
+
+    mods = local_server.discover_workshop_mods(game)
+    assert [(mod.path.name, mod.source, mod.kind) for mod in mods] == [
+        ("@CF", cf, "cf"), ("@VPPAdminTools", vpp, "vpp"),
+    ]
+    mission = game / "mpmissions" / "dayzOffline.chernarusplus"
+    mission.mkdir(parents=True)
+    (mission / "init.c").touch()
+    (game / "DayZDiag_x64.exe").touch()
+    settings = dict(game=str(game), mission=str(mission), mods=["@VPPAdminTools"])
+    plan = local_server.plan_local_server(settings, None, tmp_path / "managed")
+    assert plan.mods == (cf, vpp)
+    server, client = local_server.local_server_commands(plan, mission, "test")
+    assert f"-mod={cf};{vpp}" in server and f"-mod={cf};{vpp}" in client
+
+    workshop.rename(game / "inactive_workshop")
+    assert [(mod.path.name, mod.title) for mod in local_server.discover_workshop_mods(game)] == [
+        (cf.name, "Community Framework"), (vpp.name, "VPP Admin Tools"),
+    ]
+
+
+def test_local_server_uses_manual_workshop_folder_for_launch(tmp_path):
+    import rag_local_server as local_server
+
+    game = tmp_path / "DayZ"
+    mission = game / "mpmissions" / "dayzOffline.chernarusplus"
+    mission.mkdir(parents=True)
+    (mission / "init.c").touch()
+    (game / "DayZDiag_x64.exe").touch()
+    default = game / "!Workshop" / "@Default Mod"
+    manual = tmp_path / "mod collection" / "@Other Mod"
+    for folder in (default, manual):
+        (folder / "addons").mkdir(parents=True)
+        (folder / "addons" / "test.pbo").touch()
+
+    assert [mod.source for mod in local_server.discover_workshop_mods(game)] == [default]
+    assert [mod.source for mod in local_server.discover_workshop_mods(game, manual.parent)] == [manual]
+    settings = dict(game=str(game), mission=str(mission), mods=[manual.name], workshop_folder=str(manual.parent))
+    plan = local_server.plan_local_server(settings, None, tmp_path / "managed")
+    assert plan.mods == (manual,)
+
+
 def test_stock_mission_download_checks_files_before_installing(tmp_path, monkeypatch):
     import hashlib
     import json
