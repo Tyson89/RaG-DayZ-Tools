@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.9
+
+### PBO Builder
+
+- Local Server resolves `!Workshop` links to the actual Steam mod folders and checks Steam libraries directly if no linked mods are usable.
+- Added a folder picker to the Workshop mods tab. Builder remembers the selected folder, and **Use Default** restores automatic detection.
+
 ## 1.0.8
 
 ### PBO Builder
